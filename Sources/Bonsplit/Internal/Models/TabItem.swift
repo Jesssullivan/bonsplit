@@ -56,6 +56,15 @@ struct TabItem: Identifiable, Hashable, Codable {
 
     static func == (lhs: TabItem, rhs: TabItem) -> Bool {
         lhs.id == rhs.id
+            && lhs.title == rhs.title
+            && lhs.hasCustomTitle == rhs.hasCustomTitle
+            && lhs.icon == rhs.icon
+            && lhs.iconImageData == rhs.iconImageData
+            && lhs.kind == rhs.kind
+            && lhs.isDirty == rhs.isDirty
+            && lhs.showsNotificationBadge == rhs.showsNotificationBadge
+            && lhs.isLoading == rhs.isLoading
+            && lhs.isPinned == rhs.isPinned
     }
 
     private enum CodingKeys: String, CodingKey {
