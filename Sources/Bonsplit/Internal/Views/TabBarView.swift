@@ -2,6 +2,51 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 
+public enum BonsplitTabBarHitRegionRegistry {
+    private static let lock = NSLock()
+    private static let registeredViews = NSHashTable<NSView>.weakObjects()
+
+    static func register(_ view: NSView) {
+        lock.lock()
+        registeredViews.add(view)
+        lock.unlock()
+    }
+
+    static func unregister(_ view: NSView) {
+        lock.lock()
+        registeredViews.remove(view)
+        lock.unlock()
+    }
+
+    private static func snapshot() -> [NSView] {
+        lock.lock()
+        let views = registeredViews.allObjects
+        lock.unlock()
+        return views
+    }
+
+    private static func isVisibleInHierarchy(_ view: NSView) -> Bool {
+        var current: NSView? = view
+        while let candidate = current {
+            guard !candidate.isHidden, candidate.alphaValue > 0 else { return false }
+            current = candidate.superview
+        }
+        return true
+    }
+
+    public static func containsWindowPoint(_ windowPoint: CGPoint, in window: NSWindow) -> Bool {
+        let epsilon = max(0.5, 1.0 / max(1.0, window.backingScaleFactor))
+        for view in snapshot() {
+            guard view.window === window, isVisibleInHierarchy(view) else { continue }
+            let frameInWindow = view.convert(view.bounds, to: nil).insetBy(dx: -epsilon, dy: -epsilon)
+            if frameInWindow.contains(windowPoint) {
+                return true
+            }
+        }
+        return false
+    }
+}
+
 private struct SelectedTabFramePreferenceKey: PreferenceKey {
     static let defaultValue: CGRect? = nil
 
@@ -12,7 +57,122 @@ private struct SelectedTabFramePreferenceKey: PreferenceKey {
     }
 }
 
+@MainActor
+private final class TabBarScrollViewBridge: ObservableObject {
+    private struct ScrollMetrics {
+        let offset: CGFloat
+        let documentWidth: CGFloat
+        let viewportWidth: CGFloat
+    }
+
+    weak var scrollView: NSScrollView?
+
+    func attach(_ scrollView: NSScrollView?) {
+        self.scrollView = scrollView
+        enforceLeadingEdgeIfContentFits(reason: "attach")
+    }
+
+    private func currentMetrics() -> ScrollMetrics? {
+        guard let scrollView else { return nil }
+
+        let clipView = scrollView.contentView
+        let documentWidth = max(
+            scrollView.documentView?.frame.width ?? 0,
+            scrollView.documentView?.bounds.width ?? 0
+        )
+        let viewportWidth = clipView.bounds.width
+        return ScrollMetrics(
+            offset: clipView.bounds.origin.x,
+            documentWidth: documentWidth,
+            viewportWidth: viewportWidth
+        )
+    }
+
+    func shouldPreferLeadingTarget(
+        selectedTabId: UUID?,
+        fallbackContentWidth: CGFloat,
+        fallbackContainerWidth: CGFloat
+    ) -> Bool {
+        guard selectedTabId != nil else { return true }
+
+        if let metrics = currentMetrics(), metrics.viewportWidth > 0 {
+            return TabBarStyling.shouldKeepLeadingAligned(
+                contentWidth: metrics.documentWidth,
+                containerWidth: metrics.viewportWidth
+            )
+        }
+
+        return TabBarStyling.shouldKeepLeadingAligned(
+            contentWidth: fallbackContentWidth,
+            containerWidth: fallbackContainerWidth
+        )
+    }
+
+    func enforceLeadingEdgeIfContentFits(reason: String) {
+        guard let metrics = currentMetrics(), metrics.viewportWidth > 0 else { return }
+        guard TabBarStyling.shouldKeepLeadingAligned(
+            contentWidth: metrics.documentWidth,
+            containerWidth: metrics.viewportWidth
+        ) else {
+            return
+        }
+
+        resetToLeadingEdgeIfNeeded(reason: reason)
+    }
+
+    func resetToLeadingEdgeIfNeeded(reason: String) {
+        guard let metrics = currentMetrics() else { return }
+
+        let currentOffset = metrics.offset
+        guard abs(currentOffset) > 0.5 else { return }
+
+        guard let scrollView else { return }
+        #if DEBUG
+        dlog(
+            "tab.bar.resetLeading reason=\(reason) " +
+            "offset=\(Int(currentOffset.rounded())) " +
+            "doc=\(Int(metrics.documentWidth.rounded())) " +
+            "viewport=\(Int(metrics.viewportWidth.rounded()))"
+        )
+#endif
+        let clipView = scrollView.contentView
+        clipView.scroll(to: NSPoint(x: 0, y: clipView.bounds.origin.y))
+        scrollView.reflectScrolledClipView(clipView)
+
+        // SwiftUI's ScrollView can briefly restore the stale offset during the same
+        // layout cycle. Re-apply the correction on the next turn to keep split-pane
+        // tab bars pinned to the leading edge once they stop overflowing.
+        DispatchQueue.main.async { [weak scrollView] in
+            guard let scrollView else { return }
+            let clipView = scrollView.contentView
+            let asyncOffset = clipView.bounds.origin.x
+            guard abs(asyncOffset) > 0.5 else { return }
+#if DEBUG
+            let documentWidth = max(
+                scrollView.documentView?.frame.width ?? 0,
+                scrollView.documentView?.bounds.width ?? 0
+            )
+            dlog(
+                "tab.bar.resetLeading.async reason=\(reason) " +
+                "offset=\(Int(asyncOffset.rounded())) " +
+                "doc=\(Int(documentWidth.rounded())) " +
+                "viewport=\(Int(clipView.bounds.width.rounded()))"
+            )
+#endif
+            clipView.scroll(to: NSPoint(x: 0, y: clipView.bounds.origin.y))
+            scrollView.reflectScrolledClipView(clipView)
+        }
+    }
+}
+
 enum TabBarStyling {
+    static let splitButtonsBackdropWidth: CGFloat = 114
+
+    enum ScrollTarget: Equatable {
+        case leading
+        case selectedTab(UUID)
+    }
+
     static func separatorSegments(
         totalWidth: CGFloat,
         gap: ClosedRange<CGFloat>?
@@ -29,6 +189,56 @@ enum TabBarStyling {
         let left = max(0, normalizedStart)
         let right = max(0, clampedTotal - normalizedEnd)
         return (left: left, right: right)
+    }
+
+    static func trailingTabContentInset(
+        showSplitButtons: Bool,
+        isMinimalMode: Bool
+    ) -> CGFloat {
+        guard showSplitButtons else { return 0 }
+
+        // In minimal mode the split buttons fade in on hover as an overlay. Reserving that
+        // width in the scroll content leaves a dead NSClipView strip when the buttons are
+        // hidden, so clicks there never reach the tab-bar chrome.
+        return isMinimalMode ? 0 : splitButtonsBackdropWidth
+    }
+
+    static func preferredScrollTarget(
+        selectedTabId: UUID?,
+        contentWidth: CGFloat,
+        containerWidth: CGFloat
+    ) -> ScrollTarget {
+        guard let selectedTabId else { return .leading }
+
+        // When the tab strip fits without horizontal scrolling, centering the selected tab
+        // can strand empty NSClipView space at the leading edge in split panes. Keep the
+        // content snapped to the leading edge until it actually overflows.
+        guard !shouldKeepLeadingAligned(contentWidth: contentWidth, containerWidth: containerWidth) else {
+            return .leading
+        }
+
+        return .selectedTab(selectedTabId)
+    }
+
+    static func shouldKeepLeadingAligned(
+        contentWidth: CGFloat,
+        containerWidth: CGFloat
+    ) -> Bool {
+        let overflowThreshold: CGFloat = 1
+        return contentWidth <= containerWidth + overflowThreshold
+    }
+
+    static func shouldForceResetToLeading(
+        scrollOffset: CGFloat,
+        contentWidth: CGFloat,
+        containerWidth: CGFloat
+    ) -> Bool {
+        guard shouldKeepLeadingAligned(contentWidth: contentWidth, containerWidth: containerWidth) else {
+            return false
+        }
+
+        let overflowThreshold: CGFloat = 1
+        return abs(scrollOffset) > overflowThreshold
     }
 }
 
@@ -75,6 +285,7 @@ struct TabBarView: View {
     @State private var containerWidth: CGFloat = 0
     @State private var selectedTabFrameInBar: CGRect?
     @StateObject private var controlKeyMonitor = TabControlShortcutKeyMonitor()
+    @StateObject private var scrollViewBridge = TabBarScrollViewBridge()
 
     private var canScrollLeft: Bool {
         scrollOffset > 1
@@ -104,11 +315,73 @@ struct TabBarView: View {
         isFocused && controlKeyMonitor.isShortcutHintVisible
     }
 
+    private var isMinimalMode: Bool {
+        presentationMode == "minimal"
+    }
+
+    private var trailingTabContentInset: CGFloat {
+        TabBarStyling.trailingTabContentInset(
+            showSplitButtons: showSplitButtons,
+            isMinimalMode: isMinimalMode
+        )
+    }
+
+    private var leadingScrollAnchorId: String {
+        "tab-bar-leading-\(pane.id.id.uuidString)"
+    }
+
+    private func focusPaneFromTabBarChrome() -> Bool {
+        guard !isFocused else { return false }
+        withTransaction(Transaction(animation: nil)) {
+            controller.focusPane(pane.id)
+        }
+        return true
+    }
+
+    private func scrollToPreferredTarget(_ proxy: ScrollViewProxy, selectedTabId: UUID?) {
+        let target: TabBarStyling.ScrollTarget
+        if scrollViewBridge.shouldPreferLeadingTarget(
+            selectedTabId: selectedTabId,
+            fallbackContentWidth: contentWidth,
+            fallbackContainerWidth: containerWidth
+        ) {
+            target = .leading
+        } else if let selectedTabId {
+            target = .selectedTab(selectedTabId)
+        } else {
+            target = .leading
+        }
+
+        withTransaction(Transaction(animation: nil)) {
+            switch target {
+            case .leading:
+                proxy.scrollTo(leadingScrollAnchorId, anchor: .leading)
+            case .selectedTab(let tabId):
+                proxy.scrollTo(tabId, anchor: .center)
+            }
+        }
+
+        if target == .leading,
+           TabBarStyling.shouldForceResetToLeading(
+                scrollOffset: scrollOffset,
+                contentWidth: contentWidth,
+                containerWidth: containerWidth
+           ) {
+            scrollViewBridge.resetToLeadingEdgeIfNeeded(reason: "scrollToPreferredTarget")
+        } else if target == .leading {
+            scrollViewBridge.enforceLeadingEdgeIfContentFits(reason: "scrollToPreferredTarget")
+        }
+    }
+
 
     var body: some View {
         HStack(spacing: 0) {
             if appearance.tabBarLeadingInset > 0 && controller.internalController.rootNode.allPaneIds.first == pane.id {
-                TabBarDragZoneView { return false }
+                TabBarDragZoneView(
+                    isMinimalMode: isMinimalMode,
+                    isFocusedPane: isFocused,
+                    onSingleClick: focusPaneFromTabBarChrome
+                ) { return false }
                     .frame(width: appearance.tabBarLeadingInset)
             }
             // Scrollable tabs with fade overlays
@@ -116,6 +389,10 @@ struct TabBarView: View {
                 ScrollViewReader { proxy in
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: TabBarMetrics.tabSpacing) {
+                            Color.clear
+                                .frame(width: 0, height: TabBarMetrics.tabHeight)
+                                .id(leadingScrollAnchorId)
+
                             ForEach(Array(pane.tabs.enumerated()), id: \.element.id) { index, tab in
                                 tabItem(for: tab, at: index)
                                     .id(tab.id)
@@ -125,7 +402,7 @@ struct TabBarView: View {
                             dropZoneAfterTabs
                         }
                         .padding(.horizontal, TabBarMetrics.barPadding)
-                        .padding(.trailing, showSplitButtons ? 114 : 0)
+                        .padding(.trailing, trailingTabContentInset)
                         .animation(nil, value: pane.tabs.map(\.id))
                         .background(
                             GeometryReader { contentGeo in
@@ -142,17 +419,33 @@ struct TabBarView: View {
                             }
                         )
                     }
-                    // When the tab strip is shorter than the visible area, allow dropping in the
-                    // empty trailing space without forcing tabs to stretch.
+                    .background(
+                        TabBarScrollViewResolver { scrollView in
+                            scrollViewBridge.attach(scrollView)
+                        }
+                        .frame(width: 0, height: 0)
+                    )
+                    // When the tab strip is shorter than the visible area, place a single
+                    // drag zone over both the empty trailing space AND the 30pt inline
+                    // dropZoneAfterTabs (extended leftward by 30pt). The inline zone's
+                    // DragNSView is then visually covered, so all clicks in this region land
+                    // on this overlay's single DragNSView. AppKit tracks `clickCount` per
+                    // view, so without this an unlucky shift in the inline/overlay boundary
+                    // between two clicks would split a double-click into two clickCount=1
+                    // events and the new-tab action would never fire.
                     .overlay(alignment: .trailing) {
                         let trailing = max(0, containerGeo.size.width - contentWidth)
                         if trailing >= 1 {
-                            TabBarDragZoneView {
+                            TabBarDragZoneView(
+                                isMinimalMode: isMinimalMode,
+                                isFocusedPane: isFocused,
+                                onSingleClick: focusPaneFromTabBarChrome
+                            ) {
                                 guard splitViewController.isInteractive else { return false }
                                 controller.requestNewTab(kind: "terminal", inPane: pane.id)
                                 return true
                             }
-                            .frame(width: trailing, height: TabBarMetrics.tabHeight)
+                            .frame(width: trailing + 30, height: TabBarMetrics.tabHeight)
                             .onDrop(of: [.tabTransfer], delegate: TabDropDelegate(
                                 targetIndex: pane.tabs.count,
                                 pane: pane,
@@ -166,35 +459,55 @@ struct TabBarView: View {
                     .coordinateSpace(name: "tabScroll")
                     .onAppear {
                         containerWidth = containerGeo.size.width
-                        if let tabId = pane.selectedTabId {
-                            proxy.scrollTo(tabId, anchor: .center)
-                        }
+                        scrollToPreferredTarget(proxy, selectedTabId: pane.selectedTabId)
                     }
                     .onChange(of: containerGeo.size.width) { _, newWidth in
                         containerWidth = newWidth
+                        scrollToPreferredTarget(proxy, selectedTabId: pane.selectedTabId)
+                    }
+                    .onChange(of: contentWidth) { _, _ in
+                        scrollToPreferredTarget(proxy, selectedTabId: pane.selectedTabId)
                     }
                     .onChange(of: pane.selectedTabId) { _, newTabId in
-                        if let tabId = newTabId {
-                            withTransaction(Transaction(animation: nil)) {
-                                proxy.scrollTo(tabId, anchor: .center)
-                            }
-                        }
+                        scrollToPreferredTarget(proxy, selectedTabId: newTabId)
                     }
                 }
                 .frame(height: TabBarMetrics.barHeight)
                 .mask(combinedMask)
-                // Buttons float on top. No backdrop color needed because
-                // the mask hides scroll content and the tab bar's own
-                // background shows through naturally.
+                // Split buttons sit on top of the tab strip in their own opaque backdrop.
+                // The backdrop visually obscures any tabs that scroll under the buttons,
+                // and (critically) does not break hit testing on tabs outside the backdrop —
+                // unlike the prior approach of using a `Color.clear` region in `combinedMask`,
+                // which silently blocked SwiftUI hit tests in the masked-out area and let
+                // tab clicks fall through to `TabBarDragAndHoverView` (which performs a
+                // window drag in minimal mode).
                 .overlay(alignment: .trailing) {
                     if showSplitButtons {
-                        let shouldShow = presentationMode != "minimal" || isHoveringTabBar
-                        splitButtons
-                            .saturation(tabBarSaturation)
-                            .padding(.bottom, 1)
-                            .opacity(shouldShow ? 1 : 0)
-                            .allowsHitTesting(shouldShow)
-                            .animation(.easeInOut(duration: 0.14), value: shouldShow)
+                        let shouldShow = !isMinimalMode || isHoveringTabBar
+                        let backdropColor = Color(nsColor: Self.buttonBackdropColor(
+                            for: appearance,
+                            focused: isFocused,
+                            style: fadeColorStyle
+                        ))
+                        ZStack(alignment: .trailing) {
+                            HStack(spacing: 0) {
+                                LinearGradient(
+                                    colors: [backdropColor.opacity(0), backdropColor],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                                .frame(width: 24)
+                                Rectangle().fill(backdropColor)
+                            }
+                            .frame(width: TabBarStyling.splitButtonsBackdropWidth)
+
+                            splitButtons
+                                .saturation(tabBarSaturation)
+                        }
+                        .padding(.bottom, 1)
+                        .opacity(shouldShow ? 1 : 0)
+                        .allowsHitTesting(shouldShow)
+                        .animation(.easeInOut(duration: 0.14), value: shouldShow)
                     }
                 }
             }
@@ -203,7 +516,7 @@ struct TabBarView: View {
         .coordinateSpace(name: "tabBar")
         .background(tabBarBackground)
         .background(TabBarDragAndHoverView(
-            isMinimalMode: presentationMode == "minimal",
+            isMinimalMode: isMinimalMode,
             onHoverChanged: { isHoveringTabBar = $0 }
         ))
         .background(
@@ -435,7 +748,11 @@ struct TabBarView: View {
 
     @ViewBuilder
     private var dropZoneAfterTabs: some View {
-        TabBarDragZoneView {
+        TabBarDragZoneView(
+            isMinimalMode: isMinimalMode,
+            isFocusedPane: isFocused,
+            onSingleClick: focusPaneFromTabBarChrome
+        ) {
             guard splitViewController.isInteractive else { return false }
             controller.requestNewTab(kind: "terminal", inPane: pane.id)
             return true
@@ -571,32 +888,31 @@ struct TabBarView: View {
     }
 
     // MARK: - Combined Mask (scroll fades + button area)
+    //
+    // IMPORTANT: SwiftUI's `.mask()` with `Color.clear` regions blocks hit testing on the
+    // masked content in those regions. Previously this mask used a 90pt clear region at the
+    // trailing edge to hide tabs under the split buttons; that caused clicks on tabs in that
+    // 90pt area to fall through the masked ScrollView to the `TabBarDragAndHoverView`
+    // background, which (in minimal mode) interpreted the click as a window drag instead
+    // of a tab tap. Keep the entire mask opaque so hit testing works on every tab; the split
+    // buttons' opaque backdrop (rendered in the splitButtons overlay) handles the visual
+    // obscuring of tabs underneath.
 
     @ViewBuilder
     private var combinedMask: some View {
         let fadeWidth: CGFloat = 24
-        let shouldShowButtons = showSplitButtons && (presentationMode != "minimal" || isHoveringTabBar)
-        let buttonClearWidth: CGFloat = shouldShowButtons ? 90 : 0
-        let buttonFadeWidth: CGFloat = shouldShowButtons ? fadeWidth : 0
-
         HStack(spacing: 0) {
             // Left scroll fade
             LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing)
                 .frame(width: canScrollLeft ? fadeWidth : 0)
 
-            // Visible content area
+            // Visible content area (always opaque so hit testing reaches the tabs)
             Rectangle().fill(Color.black)
 
-            // Right: either scroll fade or button area fade
+            // Right scroll fade only when scroll content actually overflows.
             LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
-                .frame(width: canScrollRight || shouldShowButtons ? fadeWidth : 0)
-
-            // Button clear area (content hidden here)
-            if shouldShowButtons {
-                Color.clear.frame(width: buttonClearWidth)
-            }
+                .frame(width: canScrollRight ? fadeWidth : 0)
         }
-        .animation(.easeInOut(duration: 0.14), value: shouldShowButtons)
     }
 
     // MARK: - Fade Overlays
@@ -690,6 +1006,25 @@ private struct TabBarDragAndHoverView: NSViewRepresentable {
 
         override var mouseDownCanMoveWindow: Bool { false }
 
+        deinit {
+            BonsplitTabBarHitRegionRegistry.unregister(self)
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            BonsplitTabBarHitRegionRegistry.unregister(self)
+            if window != nil {
+                BonsplitTabBarHitRegionRegistry.register(self)
+            }
+        }
+
+        override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            if superview == nil {
+                BonsplitTabBarHitRegionRegistry.unregister(self)
+            }
+        }
+
         override func updateTrackingAreas() {
             super.updateTrackingAreas()
             if let existing = hoverTrackingArea {
@@ -713,6 +1048,9 @@ private struct TabBarDragAndHoverView: NSViewRepresentable {
         }
 
         override func mouseDown(with event: NSEvent) {
+#if DEBUG
+            dlog("tab.bar.bg.mouseDown isMinimal=\(isMinimalMode ? 1 : 0) clickCount=\(event.clickCount)")
+#endif
             guard isMinimalMode, let window else {
                 super.mouseDown(with: event)
                 return
@@ -733,11 +1071,17 @@ private struct TabBarDragAndHoverView: NSViewRepresentable {
     }
 }
 
-private struct TabBarDragZoneView: NSViewRepresentable {
+struct TabBarDragZoneView: NSViewRepresentable {
+    let isMinimalMode: Bool
+    let isFocusedPane: Bool
+    let onSingleClick: () -> Bool
     let onDoubleClick: () -> Bool
 
     func makeNSView(context: Context) -> DragNSView {
         let view = DragNSView()
+        view.isMinimalMode = isMinimalMode
+        view.isFocusedPane = isFocusedPane
+        view.onSingleClick = onSingleClick
         view.onDoubleClick = onDoubleClick
         view.wantsLayer = true
         view.layer?.backgroundColor = NSColor.clear.cgColor
@@ -745,48 +1089,199 @@ private struct TabBarDragZoneView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: DragNSView, context: Context) {
+        nsView.isMinimalMode = isMinimalMode
+        nsView.isFocusedPane = isFocusedPane
+        nsView.onSingleClick = onSingleClick
         nsView.onDoubleClick = onDoubleClick
     }
 
     final class DragNSView: NSView {
+        var isMinimalMode = false
+        var isFocusedPane = false
+        var onSingleClick: (() -> Bool)?
         var onDoubleClick: (() -> Bool)?
+        var performWindowDrag: ((NSEvent) -> Bool)?
+        private var pendingWindowDragEvent: NSEvent?
+        private var pendingWindowDragStart: NSPoint?
 
-        override var mouseDownCanMoveWindow: Bool {
-            return UserDefaults.standard.string(forKey: "workspacePresentationMode") == "minimal"
-        }
+        private static let windowDragStartDistanceSquared: CGFloat = 16
+
+        // Must stay false so AppKit does not intercept mouseUp as part of its
+        // own window-drag tracking. When AppKit steals mouseUp from the first
+        // click, the second click of a double-click is registered as a fresh
+        // clickCount=1 instead of 2, making new-tab double-clicks flaky. We
+        // still support window dragging via the custom mouseDragged →
+        // window.performDrag flow below. See `NonDraggableHostingView` in
+        // SplitNodeView.swift for the same class of bug on pane tab clicks.
+        override var mouseDownCanMoveWindow: Bool { false }
 
         override func hitTest(_ point: NSPoint) -> NSView? {
             return bounds.contains(point) ? self : nil
         }
 
         override func mouseDown(with event: NSEvent) {
+#if DEBUG
+            let point = convert(event.locationInWindow, from: nil)
+            dlog(
+                "tab.bar.dragZone.mouseDown isMinimal=\(isMinimalMode ? 1 : 0) " +
+                "focused=\(isFocusedPane ? 1 : 0) clickCount=\(event.clickCount) " +
+                "point=\(point.x.rounded()),\(point.y.rounded()) " +
+                "bounds=\(bounds.width.rounded())x\(bounds.height.rounded())"
+            )
+#endif
             guard let window = self.window else {
                 super.mouseDown(with: event)
                 return
             }
 
-            if event.clickCount >= 2 {
-                if UserDefaults.standard.string(forKey: "workspacePresentationMode") == "minimal" {
-                    let action = UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["AppleActionOnDoubleClick"] as? String
-                    switch action {
-                    case "Minimize": window.miniaturize(nil)
-                    default: window.zoom(nil)
-                    }
-                    return
-                } else {
+            // Standard (non-minimal) mode: a click in the empty trailing area
+            // should create a new tab on the very first click, not require a
+            // double-click. We dedupe subsequent clicks of the same gesture so
+            // a real double-click doesn't create two tabs back-to-back.
+            if !isMinimalMode {
+                clearPendingWindowDrag()
+                if event.clickCount == 1 {
                     if onDoubleClick?() == true {
+#if DEBUG
+                        dlog("tab.bar.dragZone.singleClick action=newTab")
+#endif
                         return
                     }
+                    super.mouseDown(with: event)
+                    return
                 }
+                // clickCount >= 2: same gesture as a click we already acted on.
+#if DEBUG
+                dlog("tab.bar.dragZone.click skipped reason=dedupeStandardMode clickCount=\(event.clickCount)")
+#endif
+                return
             }
 
-            if UserDefaults.standard.string(forKey: "workspacePresentationMode") == "minimal" {
-                let wasMovable = window.isMovable
-                window.isMovable = true
-                window.performDrag(with: event)
-                window.isMovable = wasMovable
-            } else {
-                super.mouseDown(with: event)
+            if event.clickCount >= 2 {
+                clearPendingWindowDrag()
+                if onDoubleClick?() == true {
+#if DEBUG
+                    dlog("tab.bar.dragZone.doubleClick action=newTab")
+#endif
+                    return
+                }
+
+#if DEBUG
+                dlog("tab.bar.dragZone.doubleClick action=titlebar")
+#endif
+                performTitlebarDoubleClickAction(in: window)
+                return
+            }
+
+            if !isFocusedPane, onSingleClick?() == true {
+                clearPendingWindowDrag()
+#if DEBUG
+                dlog("tab.bar.dragZone.focusPane")
+#endif
+                return
+            }
+
+            pendingWindowDragEvent = event
+            pendingWindowDragStart = event.locationInWindow
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard isMinimalMode,
+                  let window,
+                  let pendingEvent = pendingWindowDragEvent,
+                  let start = pendingWindowDragStart else {
+                super.mouseDragged(with: event)
+                return
+            }
+
+            let dx = event.locationInWindow.x - start.x
+            let dy = event.locationInWindow.y - start.y
+            guard dx * dx + dy * dy >= Self.windowDragStartDistanceSquared else {
+                return
+            }
+
+#if DEBUG
+            dlog(
+                "tab.bar.dragZone.dragStart " +
+                "dx=\(dx.rounded()) dy=\(dy.rounded())"
+            )
+#endif
+            clearPendingWindowDrag()
+            startWindowDrag(with: pendingEvent, in: window)
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            clearPendingWindowDrag()
+            super.mouseUp(with: event)
+        }
+
+        private func clearPendingWindowDrag() {
+            pendingWindowDragEvent = nil
+            pendingWindowDragStart = nil
+        }
+
+        private func startWindowDrag(with event: NSEvent, in window: NSWindow) {
+            if let performWindowDrag, performWindowDrag(event) {
+#if DEBUG
+                dlog("tab.bar.dragZone.dragStart action=testHook")
+#endif
+                return
+            }
+            let wasMovable = window.isMovable
+            window.isMovable = true
+            defer { window.isMovable = wasMovable }
+            window.performDrag(with: event)
+#if DEBUG
+            dlog("tab.bar.dragZone.dragStart action=windowPerformDrag")
+#endif
+        }
+
+        private func performTitlebarDoubleClickAction(in window: NSWindow) {
+            let action = UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["AppleActionOnDoubleClick"] as? String
+            switch action {
+            case "Minimize": window.miniaturize(nil)
+            default: window.zoom(nil)
+            }
+        }
+    }
+}
+
+private struct TabBarScrollViewResolver: NSViewRepresentable {
+    let onResolve: (NSScrollView?) -> Void
+
+    func makeNSView(context: Context) -> ResolverView {
+        let view = ResolverView()
+        view.onResolve = onResolve
+        return view
+    }
+
+    func updateNSView(_ nsView: ResolverView, context: Context) {
+        nsView.onResolve = onResolve
+        nsView.resolveScrollView()
+    }
+
+    final class ResolverView: NSView {
+        var onResolve: ((NSScrollView?) -> Void)?
+
+        override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            resolveScrollView()
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            resolveScrollView()
+        }
+
+        override func layout() {
+            super.layout()
+            resolveScrollView()
+        }
+
+        func resolveScrollView() {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                onResolve?(self.enclosingScrollView)
             }
         }
     }
@@ -859,7 +1354,9 @@ struct TabControlShortcutModifier: Equatable {
 enum TabControlShortcutHintPolicy {
     static let intentionalHoldDelay: TimeInterval = 0.30
     static let showHintsOnCommandHoldKey = "shortcutHintShowOnCommandHold"
+    static let showHintsOnControlHoldKey = "shortcutHintShowOnControlHold"
     static let defaultShowHintsOnCommandHold = true
+    static let defaultShowHintsOnControlHold = true
 
     static func showHintsOnCommandHoldEnabled(defaults: UserDefaults = .standard) -> Bool {
         guard defaults.object(forKey: showHintsOnCommandHoldKey) != nil else {
@@ -868,15 +1365,35 @@ enum TabControlShortcutHintPolicy {
         return defaults.bool(forKey: showHintsOnCommandHoldKey)
     }
 
+    static func showHintsOnControlHoldEnabled(defaults: UserDefaults = .standard) -> Bool {
+        guard defaults.object(forKey: showHintsOnControlHoldKey) != nil else {
+            return defaultShowHintsOnControlHold
+        }
+        return defaults.bool(forKey: showHintsOnControlHoldKey)
+    }
+
+    private static func triggerAllowsHintReveal(
+        for modifierFlags: NSEvent.ModifierFlags,
+        defaults: UserDefaults = .standard
+    ) -> Bool {
+        let flags = modifierFlags.intersection(.deviceIndependentFlagsMask)
+            .subtracting([.numericPad, .function, .capsLock])
+        switch flags {
+        case [.command]:
+            return showHintsOnCommandHoldEnabled(defaults: defaults)
+        case [.control]:
+            return showHintsOnControlHoldEnabled(defaults: defaults)
+        default:
+            return false
+        }
+    }
+
     static func hintModifier(
         for modifierFlags: NSEvent.ModifierFlags,
         defaults: UserDefaults = .standard
     ) -> TabControlShortcutModifier? {
-        guard showHintsOnCommandHoldEnabled(defaults: defaults) else { return nil }
-        let flags = modifierFlags.intersection(.deviceIndependentFlagsMask)
-            .subtracting([.numericPad, .function, .capsLock])
+        guard triggerAllowsHintReveal(for: modifierFlags, defaults: defaults) else { return nil }
         let shortcut = TabControlShortcutSettings.surfaceByNumberShortcut(defaults: defaults)
-        guard flags == shortcut.modifierFlags else { return nil }
         return TabControlShortcutModifier(
             modifierFlags: shortcut.modifierFlags,
             symbol: shortcut.modifierSymbol
@@ -904,7 +1421,7 @@ enum TabControlShortcutHintPolicy {
         keyWindowNumber: Int?,
         defaults: UserDefaults = .standard
     ) -> Bool {
-        hintModifier(for: modifierFlags, defaults: defaults) != nil &&
+        triggerAllowsHintReveal(for: modifierFlags, defaults: defaults) &&
             isCurrentWindow(
                 hostWindowNumber: hostWindowNumber,
                 hostWindowIsKey: hostWindowIsKey,
